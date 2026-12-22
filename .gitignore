@@ -1,0 +1,42 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# local pi/agent artefacts
+.freepi
+
+# next.js
+.next/
+out/
+next-env.d.ts
+
+# stray curl cookie jars
+*.cookies.txt
+cookies.txt
+
+# local design notes (kept out of the repo)
+docs/
+
+# typescript build info
+tsconfig.tsbuildinfo
