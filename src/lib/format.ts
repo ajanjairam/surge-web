@@ -19,6 +19,26 @@ export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`
 }
 
+/**
+ * Compact axis tick: `0` → "0", `1536` → "1.5K", `12_000_000` → "12M".
+ *
+ * `formatSpeed()` returns an em dash for zero, which is correct beside a label
+ * but wrong on a Y axis, so the chart uses this instead.
+ */
+const AXIS_UNITS: Record<string, string> = {
+  B: 'B',
+  KB: 'K',
+  MB: 'M',
+  GB: 'G',
+  TB: 'T',
+}
+
+export function formatSpeedAxis(bytesPerSecond: number): string {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '0'
+  const [value, unit] = formatBytes(bytesPerSecond).split(' ')
+  return `${value}${AXIS_UNITS[unit ?? 'B'] ?? unit}`
+}
+
 /** 95 → "1m 35s" */
 export function formatEta(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '—'

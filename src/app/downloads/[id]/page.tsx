@@ -2,8 +2,9 @@
 
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { use } from 'react'
+import { use, useState } from 'react'
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Braces,
@@ -18,8 +19,11 @@ import {
   X,
 } from 'lucide-react'
 import type { ReactNode } from 'react'
+import { SpeedChart } from '@/components/downloads/speed-chart'
 import { SectionHeading } from '@/components/section-heading'
 import { Button } from '@/components/ui/button'
+import type { StreamState } from '@/context/surge-events-context'
+import { useDownloadSpeedSeries, useSurgeStreamState } from '@/hooks/use-download-speed'
 import { useDownloadAction, useDownloadQuery } from '@/hooks/use-downloads'
 import { useHealthState } from '@/hooks/use-health-state'
 import {
@@ -27,6 +31,7 @@ import {
   TONE_CLASS,
   displayName,
   isActive,
+  isCompleted,
   isFailed,
   isPaused,
   statusInfo,
@@ -95,6 +100,19 @@ function Field({
   )
 }
 
+/** Small label next to the chart: what the curve is doing right now. */
+function speedBadge(status: string, stream: StreamState): string {
+  if (isCompleted(status)) return 'final'
+  if (isFailed(status)) return 'stopped'
+  if (isPaused(status)) return 'paused'
+  if ((status ?? '').toLowerCase() === 'downloading') {
+    if (stream === 'live') return 'live'
+    if (stream === 'reconnecting') return 'reconnecting'
+    return 'connecting'
+  }
+  return 'waiting'
+}
+
 function fieldValue(key: string, value: unknown): ReactNode {
   if (value === null || value === undefined || value === '') return '—'
   if (typeof value === 'boolean') return value ? 'yes' : 'no'
@@ -133,6 +151,11 @@ export default function DownloadDetailPage({
     enabled: isConnected,
   })
   const action = useDownloadAction()
+
+  // Speed history comes from the SSE stream, not from the 8 s poll.
+  const [speedWindow, setSpeedWindow] = useState<60 | 300>(60)
+  const speedPoints = useDownloadSpeedSeries(id, speedWindow)
+  const streamState = useSurgeStreamState()
 
   const busy = action.isPending
 
@@ -291,6 +314,48 @@ export default function DownloadDetailPage({
           </p>
         )}
       </section>
+
+      {(isActive(item.status) || speedPoints.length > 1) && (
+        <section>
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <SectionHeading icon={<Activity className="size-3.5" />}>
+              Transfer rate
+            </SectionHeading>
+            <div className="mb-2 flex items-center gap-1.5">
+              <span className="text-[11px] text-muted-foreground">
+                {speedBadge(item.status, streamState)}
+              </span>
+              {([60, 300] as const).map((seconds) => (
+                <Button
+                  key={seconds}
+                  variant={speedWindow === seconds ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => setSpeedWindow(seconds)}
+                >
+                  {seconds === 60 ? '1m' : '5m'}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <div className="rounded-2xl border bg-card p-3 shadow-sm sm:p-4">
+            {speedPoints.length > 1 ? (
+              <SpeedChart
+                points={speedPoints}
+                avgBps={isActive(item.status) ? undefined : item.avg_speed}
+                paused={!isActive(item.status)}
+              />
+            ) : (
+              <p className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground sm:h-52">
+                <Loader2 className="size-3.5 animate-spin" />
+                {streamState === 'live'
+                  ? 'Collecting samples…'
+                  : 'Waiting for the live event stream…'}
+              </p>
+            )}
+          </div>
+        </section>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         <section>

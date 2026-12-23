@@ -1,0 +1,92 @@
+/**
+ * In-memory speed history per download, fed by the SSE stream.
+ *
+ * Kept deliberately small and framework-free: a `Map<id, SpeedSample[]>` with a
+ * capped length, plus a `useSyncExternalStore`-friendly subscribe/getSnapshot
+ * pair. Surge persists no speed history (only `avg_speed`), so this buffer is
+ * the only curve that exists — it lives for the session.
+ */
+
+export type SpeedSample = {
+  /** Epoch milliseconds when the sample was received. */
+  t: number
+  /** Bytes per second. */
+  bps: number
+}
+
+/** 300 samples at Surge's ~1 Hz progress tick ≈ 5 minutes of history. */
+export const MAX_SAMPLES = 300
+
+/** Surge can emit several progress frames per second; keep one per 250 ms. */
+const MIN_GAP_MS = 250
+
+/** Stable identity so `useSyncExternalStore` does not loop on an empty series. */
+export const EMPTY_SERIES: readonly SpeedSample[] = Object.freeze([])
+
+export class SpeedSeriesStore {
+  private series = new Map<string, SpeedSample[]>()
+  private listeners = new Set<() => void>()
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  getSeries = (id: string): readonly SpeedSample[] =>
+    this.series.get(id) ?? EMPTY_SERIES
+
+  push(id: string, sample: SpeedSample): void {
+    if (!id) return
+    if (!Number.isFinite(sample.t) || !Number.isFinite(sample.bps)) return
+    if (sample.bps < 0) return
+
+    const current = this.series.get(id) ?? []
+    const last = current[current.length - 1]
+    // Throttle bursts; the newest reading wins because it replaces nothing —
+    // skipping keeps existing timestamps honest instead of rewriting them.
+    if (last && sample.t - last.t < MIN_GAP_MS) return
+
+    const next =
+      current.length >= MAX_SAMPLES
+        ? [...current.slice(current.length - MAX_SAMPLES + 1), sample]
+        : [...current, sample]
+    this.series.set(id, next)
+    this.emit()
+  }
+
+  /** Drop one download's history (removed from the queue, or restarted). */
+  reset(id: string): void {
+    if (!this.series.delete(id)) return
+    this.emit()
+  }
+
+  clear(): void {
+    if (this.series.size === 0) return
+    this.series.clear()
+    this.emit()
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) listener()
+  }
+}
+
+/**
+ * Samples inside the trailing window, oldest first.
+ *
+ * Returns a new array only when the window actually trims something, so a
+ * chart re-render is caused by new data rather than by filtering.
+ */
+export function windowSamples(
+  samples: readonly SpeedSample[],
+  windowSeconds: number,
+  now: number,
+): readonly SpeedSample[] {
+  if (samples.length === 0) return samples
+  const cutoff = now - windowSeconds * 1000
+  let start = 0
+  while (start < samples.length && samples[start].t < cutoff) start += 1
+  return start === 0 ? samples : samples.slice(start)
+}

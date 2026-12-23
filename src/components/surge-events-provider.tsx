@@ -1,0 +1,105 @@
+'use client'
+
+import { useQueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  SurgeEventsContext,
+  type StreamState,
+  type SurgeEventsContextValue,
+} from '@/context/surge-events-context'
+import { useHealthState } from '@/hooks/use-health-state'
+import { SpeedSeriesStore } from '@/lib/speed-series'
+import {
+  SURGE_EVENT_NAMES,
+  isLifecycleEvent,
+  parseSurgeEvent,
+} from '@/lib/surge-events'
+
+/**
+ * Owns the single `EventSource` for the whole app.
+ *
+ * One stream filtered client-side beats one stream per page, and it also keeps
+ * the per-download speed history in `SpeedSeriesStore`. Everything else on the
+ * page still comes from the React Query polls; lifecycle frames only invalidate
+ * those queries so a pause / completion shows up immediately instead of up to
+ * 8 s later.
+ */
+export function SurgeEventsProvider({ children }: { children: ReactNode }) {
+  const [store] = useState(() => new SpeedSeriesStore())
+  // Transport state is only ever set from stream callbacks, never synchronously
+  // from the effect. `isConnected` decides whether the stream should exist at
+  // all, so "off" is derived rather than stored.
+  const [transport, setTransport] = useState<Exclude<StreamState, 'off'>>(
+    'connecting',
+  )
+  const { isConnected } = useHealthState()
+  const queryClient = useQueryClient()
+
+  useEffect(() => {
+    if (!isConnected || typeof EventSource === 'undefined') return
+
+    const source = new EventSource('/api/surge/events')
+
+    const invalidate = () => {
+      void queryClient.invalidateQueries({ queryKey: ['surge'] })
+    }
+
+    const onFrame = (event: Event) => {
+      const message = event as MessageEvent<unknown>
+      if (typeof message.data !== 'string' || message.data.length === 0) return
+
+      const parsed = parseSurgeEvent(event.type, message.data)
+      if (!parsed) return
+
+      if (event.type === 'progress') {
+        if (parsed.downloadId && parsed.speed !== undefined) {
+          store.push(parsed.downloadId, { t: Date.now(), bps: parsed.speed })
+        }
+        return
+      }
+
+      if (event.type === 'system') {
+        // Surge lost track of our view of the queue (restart, missed frames).
+        if (parsed.resyncRequired) invalidate()
+        return
+      }
+
+      if (event.type === 'removed' && parsed.downloadId) {
+        store.reset(parsed.downloadId)
+      }
+
+      if (isLifecycleEvent(event.type)) invalidate()
+    }
+
+    // `error` is overloaded: Surge sends its own `error` frames under this name,
+    // and EventSource also reports transport failures as an `error` event with
+    // no `data`. A frame means Surge; no data means the connection dropped.
+    const onError = (event: Event) => {
+      const message = event as MessageEvent<unknown>
+      if (typeof message.data === 'string' && message.data.length > 0) {
+        onFrame(event)
+        return
+      }
+      // EventSource retries on its own (~3 s); keep the last curve meanwhile.
+      setTransport('reconnecting')
+    }
+
+    for (const name of SURGE_EVENT_NAMES) {
+      source.addEventListener(name, name === 'error' ? onError : onFrame)
+    }
+    source.addEventListener('open', () => setTransport('live'))
+
+    return () => {
+      source.close()
+    }
+  }, [isConnected, queryClient, store])
+
+  const value = useMemo<SurgeEventsContextValue>(
+    () => ({ state: isConnected ? transport : 'off', store }),
+    [isConnected, transport, store],
+  )
+
+  return (
+    <SurgeEventsContext.Provider value={value}>{children}</SurgeEventsContext.Provider>
+  )
+}
