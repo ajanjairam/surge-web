@@ -7,6 +7,7 @@ import {
   Settings2,
   TriangleAlert,
 } from 'lucide-react'
+import { useRouter } from 'next/navigation'
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -33,6 +34,7 @@ const EMPTY_FORM = {
 }
 
 export default function AddPage() {
+  const router = useRouter()
   const [form, setForm] = useState(EMPTY_FORM)
   const [state, setState] = useState<SubmitState>({ status: 'idle' })
   const [urlError, setUrlError] = useState<string | null>(null)
@@ -75,6 +77,10 @@ export default function AddPage() {
       const result = await enqueueDownload(request)
       setState({ status: 'queued', result })
       setForm((previous) => ({ ...EMPTY_FORM, path: previous.path }))
+      // Straight to the new download so its progress is visible immediately.
+      // `POST /download` returns the id; without one (older Surge, odd reply)
+      // the success card below stays put instead of navigating nowhere.
+      if (result.id) router.push(`/downloads/${result.id}`)
     } catch (error) {
       setState({
         status: 'error',
