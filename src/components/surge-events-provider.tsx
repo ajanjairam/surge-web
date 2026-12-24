@@ -35,6 +35,26 @@ const PROGRESS_CACHE_MS = 500
 const STREAM_DROP_HEALTH_MS = 10_000
 
 /**
+ * Backoff for re-opening the stream ourselves.
+ *
+ * A browser `EventSource` only retries after a *network* failure: a response
+ * with a non-200 status (this app's proxy answers 502 while Surge is away)
+ * fails the connection **for good** — the browser stops retrying and never
+ * fires `open` again. So the retry has to live here, or one transient Surge
+ * hiccup leaves the chart dead for the rest of the page's life.
+ */
+const RECONNECT_BASE_MS = 1_000
+const RECONNECT_MAX_MS = 15_000
+
+/**
+ * Surge sends nothing while no download is running, so silence is not proof of
+ * a broken stream — but a half-open socket never reports an error either.
+ * Re-open it after this long without a single frame.
+ */
+const STREAM_SILENCE_MS = 120_000
+const STREAM_WATCHDOG_MS = 15_000
+
+/**
  * Owns the single `EventSource` for the whole app.
  *
  * One stream filtered client-side beats one stream per page, and it also keeps
@@ -48,7 +68,8 @@ const STREAM_DROP_HEALTH_MS = 10_000
  * `status`, `eta` and `avg_speed`, none of which are in a progress frame.
  *
  * A dropped stream also re-checks `GET /health` ahead of its 30 s poll, since
- * the stream dies before the poll would notice.
+ * the stream dies before the poll would notice, and it is re-opened by this
+ * component with backoff (see `RECONNECT_BASE_MS`).
  */
 export function SurgeEventsProvider({ children }: { children: ReactNode }) {
   const [store] = useState(() => new SpeedSeriesStore())
@@ -64,7 +85,14 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!isConnected || typeof EventSource === 'undefined') return
 
-    const source = new EventSource('/api/surge/events')
+    let source: EventSource | null = null
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let watchdog: ReturnType<typeof setInterval> | null = null
+    // Consecutive failed attempts, for the backoff. Cleared by any real frame.
+    let attempts = 0
+    // Timestamp of the newest frame, for the silence watchdog.
+    let lastFrameAt = Date.now()
+    let disposed = false
 
     const invalidate = () => {
       void queryClient.invalidateQueries({ queryKey: ['surge'] })
@@ -135,6 +163,9 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
     const onFrame = (event: Event) => {
       const message = event as MessageEvent<unknown>
       if (typeof message.data !== 'string' || message.data.length === 0) return
+      // Anything at all from Surge proves the stream is healthy again.
+      lastFrameAt = Date.now()
+      attempts = 0
 
       const parsed = parseSurgeEvent(event.type, message.data)
       if (!parsed) return
@@ -151,10 +182,14 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
         const cached = queryClient.getQueryData<DownloadStatus>(downloadDetailKey(id))
         if (cached && isClosedFile(cached.status, cached.file_missing)) return
 
-        if (parsed.speed !== undefined) {
+        // Surge tags `speed` (and the byte counters) `omitempty`, so a frame
+        // with a 0 B/s reading simply has no `speed` key. Without this branch a
+        // stalled transfer would never produce a sample and the chart would sit
+        // on "Collecting samples…" even though the stream is live.
+        if (parsed.speed !== undefined || parsed.downloaded !== undefined) {
           store.push(
             id,
-            { t: Date.now(), bps: parsed.speed },
+            { t: Date.now(), bps: parsed.speed ?? 0 },
             { downloaded: parsed.downloaded, total: parsed.total },
           )
         }
@@ -184,8 +219,10 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
         onFrame(event)
         return
       }
-      // EventSource retries on its own (~3 s); keep the last curve meanwhile.
-      setTransport('reconnecting')
+      // Transport failure (no frame payload). The browser will not retry a
+      // non-200 answer, so re-open the stream ourselves; the last curve stays
+      // on screen meanwhile.
+      scheduleReconnect()
 
       // A dropped stream is the earliest hint that Surge may be gone, and it
       // arrives far sooner than the 30 s health poll. Re-check health now so
@@ -198,13 +235,57 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    for (const name of SURGE_EVENT_NAMES) {
-      source.addEventListener(name, name === 'error' ? onError : onFrame)
+    const closeSource = () => {
+      if (!source) return
+      source.close()
+      source = null
     }
-    source.addEventListener('open', () => setTransport('live'))
+
+    /** Tears the current stream down and opens a new one after a backoff. */
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer) return
+      closeSource()
+      setTransport('reconnecting')
+      const delay = Math.min(
+        RECONNECT_MAX_MS,
+        RECONNECT_BASE_MS * 2 ** attempts,
+      )
+      attempts += 1
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        open()
+      }, delay)
+    }
+
+    const open = () => {
+      if (disposed) return
+      const next = new EventSource('/api/surge/events')
+      source = next
+      for (const name of SURGE_EVENT_NAMES) {
+        next.addEventListener(name, name === 'error' ? onError : onFrame)
+      }
+      next.addEventListener('open', () => {
+        if (disposed || source !== next) return
+        lastFrameAt = Date.now()
+        setTransport('live')
+      })
+    }
+
+    open()
+
+    // A stream that stops sending without ever erroring (a socket the OS has
+    // silently dropped) is invisible to `error`, so look for silence too.
+    watchdog = setInterval(() => {
+      if (disposed || !source) return
+      if (Date.now() - lastFrameAt <= STREAM_SILENCE_MS) return
+      scheduleReconnect()
+    }, STREAM_WATCHDOG_MS)
 
     return () => {
-      source.close()
+      disposed = true
+      if (retryTimer) clearTimeout(retryTimer)
+      if (watchdog) clearInterval(watchdog)
+      closeSource()
     }
   }, [isConnected, queryClient, store])
 
