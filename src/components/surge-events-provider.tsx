@@ -7,7 +7,8 @@ import {
   type StreamState,
   type SurgeEventsContextValue,
 } from '@/context/surge-events-context'
-import { downloadDetailKey } from '@/hooks/use-downloads'
+import { DOWNLOADS_QUERY_KEY, downloadDetailKey } from '@/hooks/use-downloads'
+import { HEALTH_QUERY_KEY } from '@/hooks/use-health'
 import { useHealthState } from '@/hooks/use-health-state'
 import { isActive, isClosedFile } from '@/lib/download-status'
 import { SpeedSeriesStore } from '@/lib/speed-series'
@@ -27,16 +28,27 @@ import {
 const PROGRESS_CACHE_MS = 500
 
 /**
+ * How often a dropped stream may trigger a `GET /health` re-check. EventSource
+ * retries about every 3 s, so without this a long outage would poll health at
+ * that rate; the poll's own cadence is 30 s.
+ */
+const STREAM_DROP_HEALTH_MS = 10_000
+
+/**
  * Owns the single `EventSource` for the whole app.
  *
  * One stream filtered client-side beats one stream per page, and it also keeps
- * the per-download speed history in `SpeedSeriesStore`. Everything else on the
- * page still comes from the React Query polls; lifecycle frames only invalidate
+ * the per-download speed history and the newest reading per download in
+ * `SpeedSeriesStore` (the dashboard sums those). Everything else on the page
+ * still comes from the React Query polls; lifecycle frames only invalidate
  * those queries so a pause / completion shows up immediately instead of up to
  * 8 s later — except for the byte/rate counters of a running download, which
- * are written straight into the detail query cache between polls (§4 of
- * `docs/progress-over-sse.md`). The poll stays the source of truth for
+ * are written straight into the detail **and** list query caches between polls
+ * (`docs/progress-over-sse.md` §6–§7). The poll stays the source of truth for
  * `status`, `eta` and `avg_speed`, none of which are in a progress frame.
+ *
+ * A dropped stream also re-checks `GET /health` ahead of its 30 s poll, since
+ * the stream dies before the poll would notice.
  */
 export function SurgeEventsProvider({ children }: { children: ReactNode }) {
   const [store] = useState(() => new SpeedSeriesStore())
@@ -61,39 +73,62 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
     // Per-id timestamp of the last cache write, so the throttle survives across
     // frames for the same download but resets when the stream is re-opened.
     const lastCacheWrite = new Map<string, number>()
+    // Same idea for the health re-check on a dropped stream.
+    let lastHealthCheck = 0
 
     /**
-     * Bridge a `progress` frame into the detail query cache.
+     * The fields a `progress` frame can supply, merged onto a cached entry.
      *
      * `status` is absent from the frame, so the poll's value is kept verbatim
      * and the write is skipped entirely once the poll no longer calls the
      * download active — a frame can lag behind a pause by a moment, and a stale
      * byte count must never overwrite a state the stream has already reported.
      */
+    const patched = (prev: DownloadStatus, frame: SurgeEvent): DownloadStatus => {
+      const downloaded = frame.downloaded ?? prev.downloaded
+      const total = frame.total ?? prev.total_size
+      return {
+        ...prev,
+        downloaded,
+        total_size: total,
+        // `progress` is not in the frame either, but it is derived the same
+        // way the server derives it; without it the bar would keep the poll's
+        // older width while the byte counter beside it moved.
+        progress:
+          frame.downloaded !== undefined && total > 0
+            ? Math.min(100, (downloaded / total) * 100)
+            : prev.progress,
+        speed: frame.speed ?? prev.speed,
+        connections: frame.connections ?? prev.connections,
+      }
+    }
+
+    /**
+     * Bridge a `progress` frame into the two caches that read a download.
+     *
+     * The detail cache is one object; the list cache is an array, where only the
+     * touched row may be replaced — every other row keeps its identity so a
+     * memoised `<DownloadRow>` skips the re-render.
+     */
     const writeProgress = (id: string, frame: SurgeEvent) => {
       const now = Date.now()
       if (now - (lastCacheWrite.get(id) ?? 0) < PROGRESS_CACHE_MS) return
       lastCacheWrite.set(id, now)
 
-      queryClient.setQueryData<DownloadStatus>(downloadDetailKey(id), (prev) => {
-        if (!prev || !isActive(prev.status)) return prev
+      queryClient.setQueryData<DownloadStatus>(downloadDetailKey(id), (prev) =>
+        prev && isActive(prev.status) ? patched(prev, frame) : prev,
+      )
 
-        const downloaded = frame.downloaded ?? prev.downloaded
-        const total = frame.total ?? prev.total_size
-        return {
-          ...prev,
-          downloaded,
-          total_size: total,
-          // `progress` is not in the frame either, but it is derived the same
-          // way the server derives it; without it the bar would keep the
-          // poll's older width while the byte counter beside it moved.
-          progress:
-            frame.downloaded !== undefined && total > 0
-              ? Math.min(100, (downloaded / total) * 100)
-              : prev.progress,
-          speed: frame.speed ?? prev.speed,
-          connections: frame.connections ?? prev.connections,
-        }
+      queryClient.setQueryData<DownloadStatus[]>(DOWNLOADS_QUERY_KEY, (prev) => {
+        if (!prev) return prev
+        const index = prev.findIndex((item) => item.id === id)
+        if (index < 0) return prev
+        const item = prev[index]
+        if (!isActive(item.status)) return prev
+
+        const next = prev.slice()
+        next[index] = patched(item, frame)
+        return next
       })
     }
 
@@ -117,7 +152,11 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
         if (cached && isClosedFile(cached.status, cached.file_missing)) return
 
         if (parsed.speed !== undefined) {
-          store.push(id, { t: Date.now(), bps: parsed.speed })
+          store.push(
+            id,
+            { t: Date.now(), bps: parsed.speed },
+            { downloaded: parsed.downloaded, total: parsed.total },
+          )
         }
         writeProgress(id, parsed)
         return
@@ -147,6 +186,16 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
       }
       // EventSource retries on its own (~3 s); keep the last curve meanwhile.
       setTransport('reconnecting')
+
+      // A dropped stream is the earliest hint that Surge may be gone, and it
+      // arrives far sooner than the 30 s health poll. Re-check health now so
+      // the navbar chip stops claiming "Connected" within seconds, throttled
+      // because the browser keeps retrying the stream on its own.
+      const now = Date.now()
+      if (now - lastHealthCheck >= STREAM_DROP_HEALTH_MS) {
+        lastHealthCheck = now
+        void queryClient.invalidateQueries({ queryKey: HEALTH_QUERY_KEY })
+      }
     }
 
     for (const name of SURGE_EVENT_NAMES) {

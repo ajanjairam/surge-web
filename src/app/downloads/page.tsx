@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useDownloadAction, useDownloadsQuery } from '@/hooks/use-downloads'
@@ -148,10 +148,16 @@ export default function DownloadsPage() {
     [visible, pageStart, pageSize],
   )
 
-  function runAction(itemId: string, kind: LifecycleAction) {
-    // The server proxy rejects unauthorised writes; no client-side check needed.
-    action.mutate({ action: kind, id: itemId })
-  }
+  // Stable identity, so a row memoised on `onAction` only re-renders when its
+  // own `item` changes — which is what keeps the SSE cache writes cheap.
+  const { mutate: mutateAction } = action
+  const runAction = useCallback(
+    (itemId: string, kind: LifecycleAction) => {
+      // The server proxy rejects unauthorised writes; no client-side check needed.
+      mutateAction({ action: kind, id: itemId })
+    },
+    [mutateAction],
+  )
 
   const filters: { key: Filter; label: string; count: number }[] = [
     { key: 'all', label: 'All', count: counts.all },
@@ -348,7 +354,12 @@ export default function DownloadsPage() {
   )
 }
 
-function DownloadRow({
+/**
+ * `memo` is load-bearing now that progress frames rewrite the list cache: a
+ * frame replaces only the row it belongs to, and every other row keeps its
+ * object identity, so only that one row re-renders.
+ */
+const DownloadRow = memo(function DownloadRow({
   item,
   busy,
   onAction,
@@ -475,4 +486,4 @@ function DownloadRow({
       </div>
     </li>
   )
-}
+})

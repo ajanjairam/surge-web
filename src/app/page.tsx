@@ -21,6 +21,7 @@ import { StatCard } from '@/components/dashboard/stat-card'
 import { ConnectionDot } from '@/components/connection-chip'
 import { SectionHeading } from '@/components/section-heading'
 import { Button } from '@/components/ui/button'
+import { useLiveTransfer } from '@/hooks/use-download-speed'
 import { useDownloadsQuery } from '@/hooks/use-downloads'
 import { useHealthState } from '@/hooks/use-health-state'
 import { useHistoryQuery } from '@/hooks/use-history'
@@ -58,6 +59,7 @@ export default function DashboardPage() {
     const active = items.filter((item) => isActive(item.status))
     return {
       active: active.length,
+      activeIds: active.map((item) => item.id),
       paused: items.filter((item) => isPaused(item.status)).length,
       failed: items.filter((item) => isFailed(item.status)).length,
       speed: active.reduce((total, item) => total + (item.speed ?? 0), 0),
@@ -68,6 +70,12 @@ export default function DashboardPage() {
       ),
     }
   }, [queue])
+
+  // The two transfer numbers move with the SSE stream; the counts above still
+  // come from the poll, because a progress frame carries no status.
+  const transfer = useLiveTransfer(live.activeIds)
+  const liveSpeed = transfer.sampled ? transfer.speed : live.speed
+  const liveRemaining = transfer.sampled ? transfer.remaining : live.remaining
 
   const [range, setRange] = useState<ChartRange>(7)
 
@@ -122,14 +130,14 @@ export default function DashboardPage() {
             label="Active now"
             value={live.active}
             hint={
-              live.active > 0 ? `${formatBytes(live.remaining)} left` : 'Idle'
+              live.active > 0 ? `${formatBytes(liveRemaining)} left` : 'Idle'
             }
             tone="active"
           />
           <StatCard
             icon={<Gauge className="size-3.5" />}
             label="Speed now"
-            value={formatSpeed(live.speed)}
+            value={formatSpeed(liveSpeed)}
             hint="Sum of active transfers"
           />
           <StatCard

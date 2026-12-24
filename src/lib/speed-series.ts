@@ -14,6 +14,20 @@ export type SpeedSample = {
   bps: number
 }
 
+/**
+ * The newest reading per download, kept beside the history so aggregate views
+ * ("speed now", "bytes left") can be summed without walking every curve.
+ *
+ * `downloaded` / `total` are only present when the frame carried them, which is
+ * every `progress` frame today.
+ */
+export type LatestReading = {
+  t: number
+  bps: number
+  downloaded?: number
+  total?: number
+}
+
 /** 300 samples at Surge's ~1 Hz progress tick ≈ 5 minutes of history. */
 export const MAX_SAMPLES = 300
 
@@ -25,6 +39,7 @@ export const EMPTY_SERIES: readonly SpeedSample[] = Object.freeze([])
 
 export class SpeedSeriesStore {
   private series = new Map<string, SpeedSample[]>()
+  private latest = new Map<string, LatestReading>()
   private listeners = new Set<() => void>()
 
   subscribe = (listener: () => void): (() => void) => {
@@ -37,10 +52,26 @@ export class SpeedSeriesStore {
   getSeries = (id: string): readonly SpeedSample[] =>
     this.series.get(id) ?? EMPTY_SERIES
 
-  push(id: string, sample: SpeedSample): void {
+  /** Newest reading for one download, or `undefined` before the first frame. */
+  getLatest = (id: string): LatestReading | undefined => this.latest.get(id)
+
+  push(
+    id: string,
+    sample: SpeedSample,
+    totals?: { downloaded?: number; total?: number },
+  ): void {
     if (!id) return
     if (!Number.isFinite(sample.t) || !Number.isFinite(sample.bps)) return
     if (sample.bps < 0) return
+
+    // The newest reading is always recorded: an aggregate that lags a burst is
+    // worse than no aggregate. Only the history is throttled below.
+    this.latest.set(id, {
+      t: sample.t,
+      bps: sample.bps,
+      downloaded: totals?.downloaded,
+      total: totals?.total,
+    })
 
     const current = this.series.get(id) ?? []
     const last = current[current.length - 1]
@@ -58,13 +89,16 @@ export class SpeedSeriesStore {
 
   /** Drop one download's history (removed from the queue, or restarted). */
   reset(id: string): void {
-    if (!this.series.delete(id)) return
+    const hadSeries = this.series.delete(id)
+    const hadLatest = this.latest.delete(id)
+    if (!hadSeries && !hadLatest) return
     this.emit()
   }
 
   clear(): void {
-    if (this.series.size === 0) return
+    if (this.series.size === 0 && this.latest.size === 0) return
     this.series.clear()
+    this.latest.clear()
     this.emit()
   }
 
