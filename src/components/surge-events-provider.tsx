@@ -9,7 +9,7 @@ import {
 } from '@/context/surge-events-context'
 import { downloadDetailKey } from '@/hooks/use-downloads'
 import { useHealthState } from '@/hooks/use-health-state'
-import { isActive } from '@/lib/download-status'
+import { isActive, isClosedFile } from '@/lib/download-status'
 import { SpeedSeriesStore } from '@/lib/speed-series'
 import type { DownloadStatus } from '@/lib/surge-api'
 import {
@@ -105,10 +105,21 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
       if (!parsed) return
 
       if (event.type === 'progress') {
-        if (parsed.downloadId && parsed.speed !== undefined) {
-          store.push(parsed.downloadId, { t: Date.now(), bps: parsed.speed })
+        if (!parsed.downloadId) return
+        const id = parsed.downloadId
+
+        // A completed download whose file is gone cannot change again, so the
+        // stream is switched off for it here — both the chart sample and the
+        // cache write — and the poll keeps owning that page. Checked against
+        // the cached entry because the frame itself carries no `status` and no
+        // `file_missing`.
+        const cached = queryClient.getQueryData<DownloadStatus>(downloadDetailKey(id))
+        if (cached && isClosedFile(cached.status, cached.file_missing)) return
+
+        if (parsed.speed !== undefined) {
+          store.push(id, { t: Date.now(), bps: parsed.speed })
         }
-        if (parsed.downloadId) writeProgress(parsed.downloadId, parsed)
+        writeProgress(id, parsed)
         return
       }
 

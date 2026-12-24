@@ -61,6 +61,19 @@ export function isCompleted(status: string): boolean {
   return COMPLETED_STATES.has((status ?? '').toLowerCase())
 }
 
+/**
+ * A finished download whose file is gone from disk (deleted, moved, unmounted).
+ * Nothing about it can change while the app is open, so the live stream has
+ * nothing to contribute: the detail page is left to the poll, and any stray
+ * `progress` frame for it is ignored rather than resurrecting the counters.
+ */
+export function isClosedFile(
+  status: string,
+  fileMissing: boolean | undefined,
+): boolean {
+  return isCompleted(status) && fileMissing === true
+}
+
 /** Filenames that are really URLs (or opaque tokens) get a friendlier title. */
 export function displayName(item: DownloadStatus): string {
   const filename = item.filename?.trim() ?? ''
