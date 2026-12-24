@@ -7,13 +7,24 @@ import {
   type StreamState,
   type SurgeEventsContextValue,
 } from '@/context/surge-events-context'
+import { downloadDetailKey } from '@/hooks/use-downloads'
 import { useHealthState } from '@/hooks/use-health-state'
+import { isActive } from '@/lib/download-status'
 import { SpeedSeriesStore } from '@/lib/speed-series'
+import type { DownloadStatus } from '@/lib/surge-api'
 import {
   SURGE_EVENT_NAMES,
   isLifecycleEvent,
   parseSurgeEvent,
+  type SurgeEvent,
 } from '@/lib/surge-events'
+
+/**
+ * `progress` frames can arrive several times a second. The chart's store caps
+ * itself at one sample per 250 ms, but a cache write re-renders the whole detail
+ * page, so it is throttled more coarsely.
+ */
+const PROGRESS_CACHE_MS = 500
 
 /**
  * Owns the single `EventSource` for the whole app.
@@ -22,7 +33,10 @@ import {
  * the per-download speed history in `SpeedSeriesStore`. Everything else on the
  * page still comes from the React Query polls; lifecycle frames only invalidate
  * those queries so a pause / completion shows up immediately instead of up to
- * 8 s later.
+ * 8 s later — except for the byte/rate counters of a running download, which
+ * are written straight into the detail query cache between polls (§4 of
+ * `docs/progress-over-sse.md`). The poll stays the source of truth for
+ * `status`, `eta` and `avg_speed`, none of which are in a progress frame.
  */
 export function SurgeEventsProvider({ children }: { children: ReactNode }) {
   const [store] = useState(() => new SpeedSeriesStore())
@@ -44,6 +58,45 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: ['surge'] })
     }
 
+    // Per-id timestamp of the last cache write, so the throttle survives across
+    // frames for the same download but resets when the stream is re-opened.
+    const lastCacheWrite = new Map<string, number>()
+
+    /**
+     * Bridge a `progress` frame into the detail query cache.
+     *
+     * `status` is absent from the frame, so the poll's value is kept verbatim
+     * and the write is skipped entirely once the poll no longer calls the
+     * download active — a frame can lag behind a pause by a moment, and a stale
+     * byte count must never overwrite a state the stream has already reported.
+     */
+    const writeProgress = (id: string, frame: SurgeEvent) => {
+      const now = Date.now()
+      if (now - (lastCacheWrite.get(id) ?? 0) < PROGRESS_CACHE_MS) return
+      lastCacheWrite.set(id, now)
+
+      queryClient.setQueryData<DownloadStatus>(downloadDetailKey(id), (prev) => {
+        if (!prev || !isActive(prev.status)) return prev
+
+        const downloaded = frame.downloaded ?? prev.downloaded
+        const total = frame.total ?? prev.total_size
+        return {
+          ...prev,
+          downloaded,
+          total_size: total,
+          // `progress` is not in the frame either, but it is derived the same
+          // way the server derives it; without it the bar would keep the
+          // poll's older width while the byte counter beside it moved.
+          progress:
+            frame.downloaded !== undefined && total > 0
+              ? Math.min(100, (downloaded / total) * 100)
+              : prev.progress,
+          speed: frame.speed ?? prev.speed,
+          connections: frame.connections ?? prev.connections,
+        }
+      })
+    }
+
     const onFrame = (event: Event) => {
       const message = event as MessageEvent<unknown>
       if (typeof message.data !== 'string' || message.data.length === 0) return
@@ -55,6 +108,7 @@ export function SurgeEventsProvider({ children }: { children: ReactNode }) {
         if (parsed.downloadId && parsed.speed !== undefined) {
           store.push(parsed.downloadId, { t: Date.now(), bps: parsed.speed })
         }
+        if (parsed.downloadId) writeProgress(parsed.downloadId, parsed)
         return
       }
 
