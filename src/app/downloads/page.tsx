@@ -228,6 +228,15 @@ export default function DownloadsPage() {
             aria-label="Filter downloads by name or URL"
             className="h-8 w-52 text-xs"
           />
+          {/*
+            `suppressHydrationWarning` is on the `<select>` and on every
+            `<option>` because React writes `selected=""` onto the matching
+            option during the server render, while the client's option props
+            never contain it — a dev-only attribute mismatch. It only covers
+            the element it is on, so it has to be repeated on the children.
+            It also absorbs an attribute a browser extension may inject into a
+            form control before hydration.
+          */}
           <select
             value={sort}
             onChange={(event) => {
@@ -235,10 +244,15 @@ export default function DownloadsPage() {
               setPage(1)
             }}
             aria-label="Sort downloads"
+            suppressHydrationWarning
             className="h-8 rounded-lg border border-input bg-transparent px-2 text-xs font-medium outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
           >
             {SORT_OPTIONS.map((option) => (
-              <option key={option.key} value={option.key}>
+              <option
+                key={option.key}
+                value={option.key}
+                suppressHydrationWarning
+              >
                 {option.label}
               </option>
             ))}
@@ -314,10 +328,11 @@ export default function DownloadsPage() {
                   setPageSize(Number(event.target.value))
                   setPage(1)
                 }}
+                suppressHydrationWarning
                 className="h-8 rounded-lg border border-input bg-transparent px-2 text-xs font-medium outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
               >
                 {PAGE_SIZES.map((size) => (
-                  <option key={size} value={size}>
+                  <option key={size} value={size} suppressHydrationWarning>
                     {size} / page
                   </option>
                 ))}
