@@ -18,6 +18,7 @@ import { memo, useCallback, useMemo, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useDownloadAction, useDownloadsQuery } from '@/hooks/use-downloads'
+import { useIsMounted } from '@/hooks/use-is-mounted'
 import { useHealthState } from '@/hooks/use-health-state'
 import {
   BAR_CLASS,
@@ -55,6 +56,11 @@ export default function DownloadsPage() {
     refetch,
   } = useDownloadsQuery({ enabled: isConnected })
   const action = useDownloadAction()
+
+  // `isFetching` is true during the server render too, so the busy variant of the
+  // refresh control must wait for the client (see `useIsMounted`).
+  const mounted = useIsMounted()
+  const refreshing = mounted && isRefreshing
 
   const [filter, setFilter] = useState<Filter>('all')
   const [sort, setSort] = useState<SortKey>('recent')
@@ -179,10 +185,10 @@ export default function DownloadsPage() {
           variant="outline"
           size="sm"
           onClick={() => void refetch()}
-          disabled={!isConnected || isRefreshing}
+          disabled={!isConnected || refreshing}
         >
-          <RefreshCw className={cn('size-3.5', isRefreshing && 'animate-spin')} />
-          {isRefreshing ? 'Refreshing' : 'Refresh'}
+          <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+          {refreshing ? 'Refreshing' : 'Refresh'}
         </Button>
       </div>
 

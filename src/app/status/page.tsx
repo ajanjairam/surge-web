@@ -23,6 +23,7 @@ import { ConnectionDot } from '@/components/connection-chip'
 import { Button } from '@/components/ui/button'
 import type { ConnectionState } from '@/context/health-context'
 import { useHealthState } from '@/hooks/use-health-state'
+import { useIsMounted } from '@/hooks/use-is-mounted'
 import { useSurgeInfo } from '@/hooks/use-surge-info'
 import { cn } from '@/lib/utils'
 
@@ -186,8 +187,12 @@ function tokenStatusFor(info: SurgeInfo | null | undefined): TokenUi {
 }
 
 export default function StatusPage() {
+  // `isChecking` is also true during the server render, so the busy variant of
+  // the control waits for the client (see `useIsMounted`).
+  const mounted = useIsMounted()
   const { report, isChecking, connection, isConnected, toggle, refresh } =
     useHealthState()
+  const checking = mounted && isChecking
   const { data: session } = useSession()
   const userName = session?.user?.name ?? ''
   const { data: surgeInfo } = useSurgeInfo({ enabled: isConnected })
@@ -269,12 +274,12 @@ export default function StatusPage() {
               variant="outline"
               size="sm"
               onClick={() => void refresh()}
-              disabled={!isConnected || isChecking}
+              disabled={!isConnected || checking}
             >
               <RefreshCw
-                className={cn('size-3.5', isChecking && 'animate-spin')}
+                className={cn('size-3.5', checking && 'animate-spin')}
               />
-              {isChecking ? 'Checking' : 'Refresh'}
+              {checking ? 'Checking' : 'Refresh'}
             </Button>
           </div>
         </div>
